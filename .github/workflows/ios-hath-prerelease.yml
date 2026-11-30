@@ -1,0 +1,78 @@
+name: Build H@H iOS prerelease
+
+on:
+  push:
+    tags:
+      - 'ios-hath-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+          cache: true
+      - name: Configure optional JHenTai API secret
+        env:
+          JH_API_SECRET_CONFIG: ${{ secrets.JH_API_SECRET_CONFIG }}
+        run: |
+          if [[ -n "$JH_API_SECRET_CONFIG" ]]; then
+            printf '%s\n' "$JH_API_SECRET_CONFIG" > lib/src/config/jh_api_secret_config.dart
+          fi
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Verify E-Hentai request encoding
+        run: flutter test test/eh_request_body_test.dart
+      - name: Build and verify unsigned IPA
+        id: package
+        run: |
+          version="${GITHUB_REF_NAME#ios-hath-v}"
+          if [[ ! "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)$ ]]; then
+            exit 1
+          fi
+          build_name="${BASH_REMATCH[1]}"
+          build_number="${BASH_REMATCH[2]}"
+          flutter precache --ios
+          xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
+          (cd ios && pod update)
+          flutter build ios -t lib/src/main.dart --release --no-codesign \
+            --build-name="$build_name" --build-number="$build_number"
+          app=build/ios/iphoneos/Runner.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$build_name"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" = "$build_number"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = top.jtmonster.jhentai
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          mkdir -p build/Payload
+          mv "$app" build/Payload/
+          ipa="JHenTai_${version}.ipa"
+          (cd build && zip -q -9 -r -y "$ipa" Payload && unzip -tq "$ipa")
+          echo "path=build/$ipa" >> "$GITHUB_OUTPUT"
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: JHenTai-iOS
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+      - name: Publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_PATH: ${{ steps.package.outputs.path }}
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          Unsigned arm64 IPA for sideloading with SideStore or AltStore.
+
+          Fixes H@H downloads that returned “Current Funds” without queueing a job. Also restores form encoding for archive cancellation, image-limit reset, and multipart image search.
+
+          Based on [JHenTai PR #867](https://github.com/jiangtian616/JHenTai/pull/867). The build runs request-encoding tests and verifies the IPA metadata and architecture.
+          EOF
+          gh release create "$GITHUB_REF_NAME" "$IPA_PATH" --verify-tag --prerelease --latest=false \
+            --title "JHenTai ${GITHUB_REF_NAME#ios-hath-v} · H@H iOS fix" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
